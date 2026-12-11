@@ -2,15 +2,17 @@
 //! The window is a hidden *top-level* window (not message-only) so it still
 //! receives the TaskbarCreated broadcast and can re-add the tray icon after
 //! an Explorer restart.
-use crate::{clipboard, hotkey, image, selection, storage, tray};
+use crate::{clipboard, config, hotkey, image, notify, record, selection, storage, tray};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use windows::core::{w, HSTRING, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::Media::Multimedia::mciSendStringW;
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub fn show_error(msg: &str) {
@@ -28,20 +30,34 @@ pub fn show_error(msg: &str) {
 /// Background jobs still running (so shutdown can let them finish).
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
+/// Counts a background job until dropped.
+pub struct Job;
+
+pub fn job() -> Job {
+    PENDING.fetch_add(1, Ordering::SeqCst);
+    Job
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Clipboard + WebP encode + save, off the UI thread. One short-lived thread
 /// per screenshot, so nothing runs while idle.
 pub fn finish(mut img: image::Image) {
     play_sound();
-    PENDING.fetch_add(1, Ordering::SeqCst);
+    let job = job();
     std::thread::spawn(move || {
+        let _job = job;
         let _ = clipboard::copy(&img); // a clipboard failure must not block saving
-        let ok = image::encode_webp(&mut img).map_or(false, |m| storage::save(&m).is_ok());
-        if !ok {
-            unsafe {
+        match image::encode_webp(&mut img).and_then(|m| storage::save(&m).ok()) {
+            Some(path) => notify::saved("Screenshot saved", path),
+            None => unsafe {
                 let _ = MessageBeep(MB_ICONHAND);
-            }
+            },
         }
-        PENDING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -106,11 +122,34 @@ pub fn run() -> Result<()> {
             None,
         )?;
 
-        tray::add(hwnd)?;
-        if let Err(e) = hotkey::register(hwnd) {
-            // Recoverable: stay alive in the tray so the user can quit cleanly.
+        // Some file handlers need COM when opened from a notification.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        // Also creates the file, so there is one to edit.
+        let (cfg, config_error) = match config::load() {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (config::Config::default(), Some(e)),
+        };
+        tray::add(hwnd, &format!("shotr - {} to capture", cfg.screenshot.label))?;
+        // Register before any message box, so the keys work while it is open.
+        let failed: Vec<String> = [
+            (hotkey::SCREENSHOT_ID, &cfg.screenshot),
+            (hotkey::RECORD_ID, &cfg.record),
+        ]
+        .into_iter()
+        .filter_map(|(id, key)| {
+            let e = hotkey::register(hwnd, id, key).err()?;
+            Some(format!("{}: {e}", key.label))
+        })
+        .collect();
+        // Recoverable: stay alive in the tray so the user can quit cleanly.
+        if let Some(e) = config_error {
+            show_error(&format!("Invalid config, using default hotkeys: {e}"));
+        }
+        if !failed.is_empty() {
             show_error(&format!(
-                "Could not register PrintScreen (in use by another app?): {e}"
+                "Could not register hotkey (in use by another app?)\n\n{}",
+                failed.join("\n")
             ));
         }
 
@@ -124,23 +163,53 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// Opens the region overlay for a recording; `None` takes the configured
+/// format. A broken config is reported instead, so nothing is recorded with
+/// settings the user did not ask for.
+fn select_recording(format: Option<record::Format>) {
+    match config::load() {
+        Ok(cfg) => {
+            let settings = cfg.settings(format.unwrap_or(cfg.format));
+            selection::show(selection::Mode::Record(settings));
+        }
+        Err(e) => show_error(&format!("Invalid config: {e}")),
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HOTKEY if wp.0 as i32 == hotkey::HOTKEY_ID => {
-            selection::show(); // ignores repeat presses while the overlay is open
+        WM_HOTKEY if wp.0 as i32 == hotkey::SCREENSHOT_ID => {
+            selection::show(selection::Mode::Shot); // ignores repeat presses while the overlay is open
+            LRESULT(0)
+        }
+        WM_HOTKEY if wp.0 as i32 == hotkey::RECORD_ID => {
+            if record::is_active() {
+                record::stop();
+            } else {
+                select_recording(None);
+            }
             LRESULT(0)
         }
         tray::WM_TRAY => {
-            if lp.0 as u32 == WM_RBUTTONUP {
-                if tray::show_menu(hwnd) == tray::CMD_QUIT {
-                    let _ = unsafe { DestroyWindow(hwnd) };
+            if lp.0 as u32 == NIN_BALLOONUSERCLICK {
+                notify::open_last();
+            } else if lp.0 as u32 == WM_RBUTTONUP {
+                match tray::show_menu(hwnd) {
+                    tray::CMD_RECORD_MP4 => select_recording(Some(record::Format::Mp4)),
+                    tray::CMD_RECORD_WEBP => select_recording(Some(record::Format::WebP)),
+                    tray::CMD_RECORD_GIF => select_recording(Some(record::Format::Gif)),
+                    tray::CMD_QUIT => {
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Give in-flight saves up to 3 s so quitting never truncates a file.
-            for _ in 0..300 {
+            record::stop(); // save an active recording
+            // Give in-flight saves up to 30 s so quitting never truncates a file.
+            for _ in 0..3000 {
                 if PENDING.load(Ordering::SeqCst) == 0 {
                     break;
                 }

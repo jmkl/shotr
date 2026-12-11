@@ -1,6 +1,7 @@
 //! Fullscreen selection overlay over the whole virtual desktop. The screen is
 //! grabbed first and shown frozen: dimmed everywhere except the selection.
 use crate::capture::Frame;
+use crate::record::Settings;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -14,7 +15,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 static OPEN: AtomicBool = AtomicBool::new(false);
 thread_local! { static FRAME: RefCell<Option<Frame>> = RefCell::new(None); } // UI thread only
 
+/// What to do with the selected region.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Shot,
+    Record(Settings),
+}
+
 struct Sel {
+    mode: Mode,
     origin: POINT,
     cur: POINT,
     dragging: bool,
@@ -22,6 +31,7 @@ struct Sel {
     vy: i32,
 }
 static STATE: Mutex<Sel> = Mutex::new(Sel {
+    mode: Mode::Shot,
     origin: POINT { x: 0, y: 0 },
     cur: POINT { x: 0, y: 0 },
     dragging: false,
@@ -47,7 +57,7 @@ fn pt(lp: LPARAM) -> POINT {
     }
 }
 
-pub fn show() {
+pub fn show(mode: Mode) {
     if crate::annotation::is_open() {
         return;
     }
@@ -77,6 +87,7 @@ pub fn show() {
         RegisterClassExW(&wc); // harmless failure if already registered
         {
             let mut s = st();
+            s.mode = mode;
             s.vx = vx;
             s.vy = vy;
             s.dragging = false;
@@ -153,11 +164,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     r.right += s.vx;
                     r.top += s.vy;
                     r.bottom += s.vy;
-                    Some(r)
+                    Some((s.mode, r))
                 }
             };
             let _ = unsafe { ReleaseCapture() };
-            if let Some(r) = done {
+            if let Some((Mode::Record(settings), r)) = done {
+                // Close the frozen overlay first: recording needs the live screen.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                if r.right - r.left >= 16 && r.bottom - r.top >= 16 {
+                    crate::record::start(r, settings);
+                }
+                return LRESULT(0);
+            }
+            if let Some((_, r)) = done {
                 let img = FRAME.with(|f| f.borrow().as_ref().and_then(|fr| fr.crop(r)));
                 if let Some(img) = img {
                     // Shift held on release = open the annotation editor.
@@ -191,9 +210,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let bmp = unsafe { CreateCompatibleBitmap(hdc, w, h) };
                 let old = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
                 let _ = unsafe { SetViewportOrgEx(mem, -r.left, -r.top, None) };
-                let (dragging, sel) = {
+                let (dragging, sel, mode) = {
                     let s = st();
-                    (s.dragging, norm(s.origin, s.cur))
+                    (s.dragging, norm(s.origin, s.cur), s.mode)
                 };
                 FRAME.with(|f| {
                     if let Some(fr) = f.borrow().as_ref() {
@@ -235,8 +254,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     unsafe {
                         FrameRect(mem, &sel, HBRUSH(GetStockObject(WHITE_BRUSH).0));
                     }
+                    let hint = match mode {
+                        Mode::Shot => "Press shift to anotate",
+                        Mode::Record(_) => "Release to record",
+                    };
                     let label: Vec<u16> = format!(
-                        "{} x {} | Press shift to anotate",
+                        "{} x {} | {hint}",
                         sel.right - sel.left,
                         sel.bottom - sel.top
                     )

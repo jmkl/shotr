@@ -1,0 +1,18 @@
+[hotkeys]
+screenshot = "PrintScreen"
+record = "Shift+PrintScreen"  # e.g. "Ctrl+Alt+R" or "F9"
+
+[record]
+format = "mp4"  # for the record hotkey: "mp4", "webp" or "gif"
+
+[mp4]
+fps = 30       # 1 to 60
+quality = 70   # 1 to 100; higher is sharper and larger
+
+[webp]
+fps = 20       # 1 to 60
+quality = 100  # 1 to 100; 100 is lossless, lower is lossy (try 75 for video)
+
+[gif]
+fps = 10       # 1 to 50
+quality = 100  # 1 to 100; lower means fewer colors per frame
